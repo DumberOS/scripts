@@ -3,18 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import re
+import shlex
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-
-
-@dataclass(frozen=True)
-class RemoteDef:
-    name: str
-    fetch: str
-    revision: str | None
 
 
 @dataclass(frozen=True)
@@ -22,78 +18,36 @@ class Project:
     path: str
     name: str
     remote: str
-    revision: str | None
-    upstream: str | None
+    revision: str
     dest_branch: str | None
-
-
-@dataclass(frozen=True)
-class UpstreamOverride:
-    url: str
-    fetch_ref: str | None = None
-    manifest_remote: str | None = None
 
 
 @dataclass(frozen=True)
 class UpstreamSpec:
     url: str
     fetch_ref: str
-    source: str
 
 
-SPECIAL_UPSTREAMS = {
-    "device/phh/treble": UpstreamOverride(
-        url="https://github.com/TrebleDroid/device_phh_treble.git",
-        fetch_ref="android-14.0",
+THIRD_PARTY = {
+    "device/phh/treble": UpstreamSpec(
+        "https://github.com/TrebleDroid/device_phh_treble.git", "android-14.0",
     ),
-    "external/selinux": UpstreamOverride(
-        url="https://android.googlesource.com/platform/external/selinux",
-        manifest_remote="aosp",
+    "vendor/hardware_overlay": UpstreamSpec(
+        "https://github.com/TrebleDroid/vendor_hardware_overlay.git", "pie",
     ),
-    "frameworks/opt/net/ims": UpstreamOverride(
-        url="https://android.googlesource.com/platform/frameworks/opt/net/ims",
-        manifest_remote="aosp",
+    "vendor/gapps": UpstreamSpec(
+        "https://gitlab.com/MindTheGapps/vendor_gapps.git", "upsilon",
     ),
-    "packages/modules/DeviceLock": UpstreamOverride(
-        url="https://android.googlesource.com/platform/packages/modules/DeviceLock",
-        manifest_remote="aosp",
-    ),
-    "packages/modules/DnsResolver": UpstreamOverride(
-        url="https://android.googlesource.com/platform/packages/modules/DnsResolver",
-        manifest_remote="aosp",
-    ),
-    "system/libbase": UpstreamOverride(
-        url="https://android.googlesource.com/platform/system/libbase",
-        manifest_remote="aosp",
-    ),
-    "system/apex": UpstreamOverride(
-        url="https://android.googlesource.com/platform/system/apex",
-        manifest_remote="aosp",
-    ),
-    "system/nfc": UpstreamOverride(
-        url="https://android.googlesource.com/platform/system/nfc",
-        manifest_remote="aosp",
-    ),
-    "vendor/hardware_overlay": UpstreamOverride(
-        url="https://github.com/TrebleDroid/vendor_hardware_overlay.git",
-        fetch_ref="pie",
-    ),
-    "vendor/gapps": UpstreamOverride(
-        url="https://gitlab.com/MindTheGapps/vendor_gapps.git",
-        fetch_ref="upsilon",
-    ),
-    "vendor/partner_gms": UpstreamOverride(
-       url="https://github.com/lineageos4microg/android_vendor_partner_gms",
-       fetch_ref="master",
+    "vendor/partner_gms": UpstreamSpec(
+        "https://github.com/lineageos4microg/android_vendor_partner_gms", "master",
     ),
 }
-
-IGNORED_LOCAL_UPSTREAM_REMOTES = {"github", "upstream", "m"}
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Merge every DumberOS project in the manifest with its upstream."
+        description="Merge DumberOS forks using the checked-out LineageOS manifest in android/.",
+        epilog="Sync android/ to the desired LineageOS release before running this tool.",
     )
     parser.add_argument(
         "--manifest",
@@ -108,6 +62,11 @@ def parse_args() -> argparse.Namespace:
         help="Only process the given project path. Can be passed multiple times.",
     )
     parser.add_argument(
+        "--lineage-aosp-only",
+        action="store_true",
+        help="Limit merges to LineageOS and AOSP projects listed in android/default.xml.",
+    )
+    parser.add_argument(
         "--remote-name",
         default="upstream",
         help="Git remote name used for upstream fetches (default: %(default)s).",
@@ -120,7 +79,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Print the git commands without executing them.",
+        help="Check local state and preview commands without fetching or changing checkouts.",
     )
     parser.add_argument(
         "--fail-fast",
@@ -140,297 +99,195 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def run(
-    args: list[str],
-    *,
-    cwd: Path | None = None,
-    dry_run: bool = False,
-    capture_output: bool = False,
-    check: bool = True,
-) -> str:
-    printable = " ".join(shell_quote(part) for part in args)
-    location = f" [{cwd}]" if cwd else ""
-    print(f"$ {printable}{location}")
-    if dry_run:
-        return ""
-    completed = subprocess.run(
-        args,
-        cwd=cwd,
-        check=check,
-        text=True,
-        capture_output=capture_output,
-    )
-    if capture_output:
-        return completed.stdout.strip()
-    return ""
+def parse_manifest(manifest_path: Path) -> dict[str, Project]:
+    """Resolve the default, remote and per-project revisions across repo includes."""
+    root = manifest_path.parent
 
+    def entries(path: Path):
+        for element in ET.parse(path).getroot():
+            if element.tag == "include":
+                yield from entries(root / element.attrib["name"])
+            else:
+                yield element
 
-def shell_quote(text: str) -> str:
-    if not text or any(ch.isspace() for ch in text) or any(ch in "'\"$`" for ch in text):
-        return "'" + text.replace("'", "'\"'\"'") + "'"
-    return text
-
-
-def parse_manifest(manifest_path: Path) -> tuple[dict[str, RemoteDef], list[Project], str, str | None]:
-    root = ET.parse(manifest_path).getroot()
-
-    remotes: dict[str, RemoteDef] = {}
-    for remote in root.findall("remote"):
-        remotes[remote.attrib["name"]] = RemoteDef(
-            name=remote.attrib["name"],
-            fetch=remote.attrib["fetch"],
-            revision=remote.get("revision"),
-        )
-
-    default = root.find("default")
+    elements = list(entries(manifest_path))
+    default = next((e for e in elements if e.tag == "default"), None)
     if default is None:
-        raise SystemExit(f"{manifest_path} is missing <default>.")
-
-    default_remote = default.attrib["remote"]
-    default_revision = default.get("revision")
-
-    projects: list[Project] = []
-    for project in root.findall("project"):
-        name = project.attrib["name"]
-        if not name.startswith("DumberOS/"):
+        raise ValueError(f"{manifest_path} is missing <default>")
+    remotes = {e.attrib["name"]: e for e in elements if e.tag == "remote"}
+    projects = {}
+    for element in elements:
+        if element.tag != "project":
             continue
-        projects.append(
-            Project(
-                path=project.attrib["path"],
-                name=name,
-                remote=project.get("remote", default_remote),
-                revision=project.get("revision", default_revision),
-                upstream=project.get("upstream"),
-                dest_branch=project.get("dest-branch"),
-            )
+        name = element.attrib["name"]
+        path = element.get("path", name)
+        remote = element.get("remote", default.attrib["remote"])
+        revision = (
+            element.get("revision") or remotes[remote].get("revision") or default.get("revision")
         )
+        if not revision or path in projects:
+            raise ValueError(f"{manifest_path}: missing revision or duplicate path for {path}")
+        projects[path] = Project(path, name, remote, revision, element.get("dest-branch"))
+    return projects
 
-    return remotes, projects, default_remote, default_revision
 
-
-def normalize_branch_name(ref: str | None) -> str | None:
-    if not ref:
+def resolve_upstream(
+    path: str, lineage: dict[str, Project], lineage_aosp_only: bool
+) -> UpstreamSpec | None:
+    project = lineage.get(path)
+    if project is None:
+        return None if lineage_aosp_only else THIRD_PARTY.get(path)
+    if project.remote == "github" and project.name.startswith("LineageOS/"):
+        url = f"https://github.com/{project.name}.git"
+    elif project.remote == "aosp" or project.remote.startswith("aosp-"):
+        url = f"https://android.googlesource.com/{project.name}"
+    else:
         return None
-    for prefix in ("refs/heads/", "refs/tags/", "refs/remotes/"):
-        if ref.startswith(prefix):
-            return ref[len(prefix) :]
-    return ref
+    return UpstreamSpec(url, project.revision)
 
 
-def default_target_branch(project: Project) -> str:
-    branch = normalize_branch_name(project.dest_branch) or normalize_branch_name(project.upstream)
-    if branch is None:
-        raise ValueError(f"{project.path}: could not determine target branch from manifest.")
-    return branch
+def target_branch(project: Project) -> str:
+    # repo sync checks out revision. dest-branch only determines the destination
+    # when the checkout is pinned to a commit or tag.
+    branch = project.revision
+    if branch.startswith("refs/tags/") or re.fullmatch(r"[a-fA-F0-9]{40}", branch):
+        if not project.dest_branch or project.dest_branch.startswith("refs/tags/"):
+            raise ValueError(f"{project.path}: no destination branch for {branch}")
+        branch = project.dest_branch
+    return branch.removeprefix("refs/heads/")
 
 
-def local_remote_urls(repo_path: Path) -> dict[str, str]:
-    output = run(
-        ["git", "remote", "-v"],
-        cwd=repo_path,
-        capture_output=True,
-    )
-    urls: dict[str, str] = {}
-    for line in output.splitlines():
-        parts = line.split()
-        if len(parts) >= 3 and parts[2] == "(fetch)":
-            urls[parts[0]] = parts[1]
-    return urls
+def git(repo: Path, *args: str) -> str:
+    return subprocess.check_output(
+        ["git", "--no-optional-locks", *args], cwd=repo, text=True
+    ).strip()
 
 
-def resolve_upstream(project: Project, repo_path: Path, manifest_remotes: dict[str, RemoteDef]) -> UpstreamSpec:
-    override = SPECIAL_UPSTREAMS.get(project.path)
-    if override:
-        if override.fetch_ref:
-            fetch_ref = override.fetch_ref
-        elif override.manifest_remote:
-            fetch_ref = manifest_remotes[override.manifest_remote].revision
-        else:
-            raise ValueError(f"{project.path}: override is missing fetch_ref details.")
-        if not fetch_ref:
-            raise ValueError(f"{project.path}: override did not resolve a fetch ref.")
-        return UpstreamSpec(override.url, fetch_ref, "override")
-
-    remotes = local_remote_urls(repo_path)
-    for remote_name, url in remotes.items():
-        if remote_name in IGNORED_LOCAL_UPSTREAM_REMOTES:
-            continue
-        fetch_ref = manifest_remotes.get(remote_name, RemoteDef(remote_name, "", None)).revision
-        if not fetch_ref:
-            fetch_ref = project.upstream or project.revision
-        if not fetch_ref:
-            raise ValueError(f"{project.path}: local remote {remote_name} has no fetch ref.")
-        return UpstreamSpec(url, fetch_ref, f"local remote {remote_name}")
-
-    if "/" not in project.name:
-        raise ValueError(f"{project.path}: malformed project name {project.name!r}.")
-    _, repo_name = project.name.split("/", 1)
-    url = f"https://github.com/LineageOS/{repo_name}.git"
-    fetch_ref = project.upstream or project.revision
-    if not fetch_ref:
-        raise ValueError(f"{project.path}: no upstream ref available for Lineage fallback.")
-    return UpstreamSpec(url, fetch_ref, "Lineage fallback")
-
-
-def ensure_clean(repo_path: Path, allow_dirty: bool) -> None:
-    if allow_dirty:
-        return
-    dirty = subprocess.run(
-        ["git", "diff", "--quiet", "--ignore-submodules=all", "HEAD", "--"],
-        cwd=repo_path,
-    )
-    staged = subprocess.run(
-        ["git", "diff", "--cached", "--quiet", "--ignore-submodules=all", "--"],
-        cwd=repo_path,
-    )
-    if dirty.returncode != 0 or staged.returncode != 0:
-        raise RuntimeError(f"{repo_path}: tracked local changes present; use --allow-dirty to override.")
-
-
-def ref_exists(repo_path: Path, ref: str) -> bool:
-    result = subprocess.run(
-        ["git", "rev-parse", "--verify", "--quiet", ref],
-        cwd=repo_path,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+def is_ancestor(repo: Path, older: str, newer: str) -> bool:
+    result = subprocess.run(["git", "merge-base", "--is-ancestor", older, newer], cwd=repo)
+    if result.returncode not in (0, 1):
+        result.check_returncode()
     return result.returncode == 0
 
 
-def checkout_target_branch(repo_path: Path, branch: str, dry_run: bool) -> None:
-    current = run(
-        ["git", "symbolic-ref", "--short", "-q", "HEAD"],
-        cwd=repo_path,
-        dry_run=dry_run,
-        capture_output=True,
-        check=False,
-    )
+def check_checkout(repo: Path, branch: str, allow_dirty: bool) -> tuple[str, list[str]]:
+    """Return the destination ref and any switch needed to put it on a branch."""
+    if not (repo / ".git").exists():
+        raise RuntimeError("not a git checkout")
+    gitdir = Path(git(repo, "rev-parse", "--absolute-git-dir"))
+    for marker in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-apply", "rebase-merge"):
+        if (gitdir / marker).exists():
+            raise RuntimeError(f"unfinished Git operation ({marker})")
+    if git(repo, "ls-files", "-u"):
+        raise RuntimeError("unresolved conflicts")
+    if not allow_dirty and git(repo, "status", "--porcelain", "-uno", "--ignore-submodules=all"):
+        raise RuntimeError("tracked local changes present")
+    current = git(repo, "branch", "--show-current")
     if current == branch:
-        return
-
-    if ref_exists(repo_path, f"refs/heads/{branch}"):
-        run(["git", "checkout", branch], cwd=repo_path, dry_run=dry_run)
-        return
-
-    if ref_exists(repo_path, f"refs/remotes/github/{branch}"):
-        run(
-            ["git", "checkout", "--track", "-b", branch, f"github/{branch}"],
-            cwd=repo_path,
-            dry_run=dry_run,
-        )
-        return
-
-    # Detached repo sync checkouts are common; pin the branch to the current commit.
-    run(["git", "checkout", "-B", branch], cwd=repo_path, dry_run=dry_run)
-
-
-def configure_upstream_remote(
-    repo_path: Path,
-    remote_name: str,
-    upstream: UpstreamSpec,
-    dry_run: bool,
-) -> None:
-    existing = local_remote_urls(repo_path)
-    current_url = existing.get(remote_name)
-    if current_url == upstream.url:
-        return
-    if current_url:
-        run(
-            ["git", "remote", "set-url", remote_name, upstream.url],
-            cwd=repo_path,
-            dry_run=dry_run,
-        )
-        return
-    run(
-        ["git", "remote", "add", remote_name, upstream.url],
-        cwd=repo_path,
-        dry_run=dry_run,
-    )
+        return "HEAD", []
+    if current:
+        raise RuntimeError(f"on {current}, expected {branch} or a detached HEAD")
+    target = f"refs/heads/{branch}"
+    if target in git(repo, "for-each-ref", "--format=%(refname)", target).splitlines():
+        if not is_ancestor(repo, "HEAD", target):
+            raise RuntimeError(f"{branch} does not contain detached HEAD")
+        return target, ["switch", branch]
+    tracking = f"refs/remotes/github/{branch}"
+    remote_tip = git(repo, "for-each-ref", "--format=%(objectname)", tracking)
+    if remote_tip == git(repo, "rev-parse", "HEAD"):
+        return "HEAD", ["switch", "-c", branch, "--track", f"github/{branch}"]
+    # Keep detached local commits, even if the remote-tracking ref is older.
+    return "HEAD", ["switch", "-c", branch, "HEAD"]
 
 
 def merge_project(
-    root: Path,
-    project: Project,
-    manifest_remotes: dict[str, RemoteDef],
-    args: argparse.Namespace,
-) -> tuple[bool, str]:
-    repo_path = root / project.path
-    if not repo_path.is_dir():
-        return False, f"{project.path}: directory is missing."
-    if not (repo_path / ".git").exists():
-        return False, f"{project.path}: not a git checkout."
+    root: Path, project: Project, upstream: UpstreamSpec, args: argparse.Namespace
+) -> str:
+    repo = root / project.path
+    branch = target_branch(project)
+    remote = args.remote_name
+    print(f"\n==> {project.path} [{branch}] <- {upstream.url} {upstream.fetch_ref}")
+    destination, switch = check_checkout(repo, branch, args.allow_dirty)
 
-    ensure_clean(repo_path, args.allow_dirty)
+    def run(*cmd: str) -> None:
+        print("$", shlex.join(["git", *cmd]), flush=True)
+        if not args.dry_run:
+            subprocess.run(["git", *cmd], cwd=repo, check=True)
 
-    target_branch = default_target_branch(project)
-    upstream = resolve_upstream(project, repo_path, manifest_remotes)
+    if remote in git(repo, "remote").splitlines():
+        if git(repo, "remote", "get-url", remote) != upstream.url:
+            run("remote", "set-url", remote, upstream.url)
+    else:
+        run("remote", "add", remote, upstream.url)
+    run("fetch", "--no-tags", remote, upstream.fetch_ref)
+    if args.dry_run:
+        if switch:
+            run(*switch)
+        print("    would merge FETCH_HEAD only if not already contained")
+        if args.push:
+            print(f"    would push {branch} to {args.push_remote}")
+        return "planned"
 
-    print(f"\n==> {project.path}")
-    print(f"    target branch: {target_branch}")
-    print(f"    upstream: {upstream.url} ({upstream.fetch_ref}, {upstream.source})")
-
-    checkout_target_branch(repo_path, target_branch, args.dry_run)
-    configure_upstream_remote(repo_path, args.remote_name, upstream, args.dry_run)
-    run(
-        ["git", "fetch", args.remote_name, upstream.fetch_ref],
-        cwd=repo_path,
-        dry_run=args.dry_run,
-    )
-    run(
-        ["git", "merge", "--no-edit", "FETCH_HEAD"],
-        cwd=repo_path,
-        dry_run=args.dry_run,
-    )
+    sha = git(repo, "rev-parse", "FETCH_HEAD^{commit}")
+    contained = is_ancestor(repo, sha, destination)
+    # A previous merge may exist on the branch after repo sync detached HEAD.
+    if switch and (destination != "HEAD" or not contained or args.push):
+        run(*switch)
+    if not contained:
+        run("merge", "--no-edit", "FETCH_HEAD")
     if args.push:
-        run(
-            ["git", "push", args.push_remote, f"HEAD:{target_branch}"],
-            cwd=repo_path,
-            dry_run=args.dry_run,
-        )
-    return True, f"{project.path}: merged {upstream.fetch_ref}"
+        run("push", args.push_remote, f"HEAD:refs/heads/{branch}")
+    return "already integrated" if contained else "merged"
 
 
 def main() -> int:
     args = parse_args()
-
-    manifest_path = Path(args.manifest).resolve()
-    root = manifest_path.parent.parent.parent
-    if not (root / ".repo").exists():
+    manifest = Path(args.manifest).resolve()
+    root = manifest.parent.parent.parent
+    if not (root / ".repo").is_dir():
         raise SystemExit(f"{root} does not look like an Android repo root.")
+    if args.remote_name in {"github", "m", args.push_remote}:
+        raise SystemExit("Use a separate upstream remote from the repo and push remotes.")
 
-    manifest_remotes, projects, _, _ = parse_manifest(manifest_path)
-
+    checkout = parse_manifest(manifest)
+    android = checkout.get("android")
+    if android and re.fullmatch(r"[a-fA-F0-9]{40}", android.revision):
+        if git(root / "android", "rev-parse", "HEAD") != android.revision:
+            raise SystemExit("Sync android/ to the pinned manifest revision before merging.")
+    projects = {p: v for p, v in checkout.items() if v.name.startswith("DumberOS/")}
+    lineage = parse_manifest(root / "android/default.xml")
     selected = set(args.project)
-    if selected:
-        projects = [project for project in projects if project.path in selected]
-        missing = selected.difference(project.path for project in projects)
-        if missing:
-            raise SystemExit(f"Unknown DumberOS project path(s): {', '.join(sorted(missing))}")
+    missing = selected.difference(projects)
+    if missing:
+        raise SystemExit(f"Unknown DumberOS project path(s): {', '.join(sorted(missing))}")
 
-    successes: list[str] = []
-    failures: list[str] = []
-
-    for project in projects:
+    counts = Counter()
+    failures = []
+    for path, project in projects.items():
+        if selected and path not in selected:
+            continue
+        upstream = resolve_upstream(path, lineage, args.lineage_aosp_only)
+        if upstream is None:
+            print(f"Skipping {path} (no matching upstream in scope)")
+            counts["skipped"] += 1
+            continue
         try:
-            ok, message = merge_project(root, project, manifest_remotes, args)
-        except Exception as exc:  # noqa: BLE001
-            ok, message = False, f"{project.path}: {exc}"
-        if ok:
-            successes.append(message)
-        else:
-            failures.append(message)
-            print(f"ERROR: {message}", file=sys.stderr)
+            result = merge_project(root, project, upstream, args)
+            print(f"    {result}")
+            counts[result] += 1
+        except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
+            failures.append(f"{path}: {exc}")
+            print(f"ERROR: {failures[-1]}", file=sys.stderr)
             if args.fail_fast:
                 break
 
     print("\nSummary")
-    print(f"  succeeded: {len(successes)}")
-    print(f"  failed:    {len(failures)}")
-    if failures:
-        for failure in failures:
-            print(f"  - {failure}")
-        return 1
-    return 0
+    for result, count in counts.items():
+        print(f"  {result}: {count}")
+    print(f"  failed: {len(failures)}")
+    for failure in failures:
+        print(f"  - {failure}")
+    return int(bool(failures))
 
 
 if __name__ == "__main__":
